@@ -22,6 +22,7 @@
 #include "CuDSSBackend.h"
 #include <OPS_Globals.h>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -301,6 +302,21 @@ int CuDSSBackend::runSymbolicAnalysis()
     cuDSSCheckError(cudssExecute(m_Handle, CUDSS_PHASE_ANALYSIS, m_Config, m_Data, m_Matrix, m_Solution, m_RHS),
                     "cuDSS symbolic analysis");
     m_phaseStatus = PhaseStatus::AnalysisComplete;
+
+    // Opt-in report of cuDSS's memory estimates for this matrix (OPS_CUDSS_MEM_REPORT set): permanent and peak
+    // device memory, permanent and peak host memory, and the hybrid-mode minimum device / maximum host memory.
+    if (std::getenv("OPS_CUDSS_MEM_REPORT") != nullptr) {
+        int64_t est[16] = {0};
+        size_t written = 0;
+        if (cudssDataGet(m_Handle, m_Data, CUDSS_DATA_MEMORY_ESTIMATES, est, sizeof(est), &written) ==
+            CUDSS_STATUS_SUCCESS) {
+            opserr << "CUDSS_MEM n=" << m_numRows << " hybrid=" << (m_config.hybridMemoryMode ? 1 : 0)
+                   << " dev_perm=" << static_cast<double>(est[0]) << " dev_peak=" << static_cast<double>(est[1])
+                   << " host_perm=" << static_cast<double>(est[2]) << " host_peak=" << static_cast<double>(est[3])
+                   << " hyb_dev_min=" << static_cast<double>(est[4]) << " hyb_host_max=" << static_cast<double>(est[5])
+                   << "\n";
+        }
+    }
 
     if (applyHybridMemoryLimits() != 0) {
         return -1;
