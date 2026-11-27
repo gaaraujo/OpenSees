@@ -82,6 +82,9 @@ public:
     LinearSOESolver *getCopy(void) const override;
     void releaseDeviceResources(void) override;
 
+    // cuDSS settings of this solver; also used by integrators that factorize their own operators
+    CudaCsrMatrix::SolverConfig makeSolverConfig(CudaPrecision precision) const;
+
 protected:
 
 private:
@@ -115,7 +118,6 @@ private:
     // cuDSS initializer (to be used by constructors only)
     void init(CudaPrecision precision);
 
-    CudaCsrMatrix::SolverConfig makeSolverConfig(CudaPrecision precision) const;
     int ensureMatrix(CudaBcsrLinSOE *theSOE);
 
     CudaCsrMatrix *m_matrix = nullptr;

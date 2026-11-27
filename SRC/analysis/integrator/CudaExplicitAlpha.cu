@@ -42,6 +42,7 @@
 #include <cstring>
 
 #include "CudaCsrMatrix.h"
+#include "CudaDirectSparseSolver.h"
 #include "CudaUtils.h"
 #include "PhaseTimers.h"  // PHASETIMERS
 #include <cuda_runtime.h>
@@ -205,6 +206,11 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
     thrust::device_vector<T> d_alphaSol;     // alphaSol1 = alpha^{-1} M Uddot_n
     thrust::device_vector<T> d_massDiag;     // diagonal of M when M is diagonal (massDiagonal)
     bool massDiagonal = false;               // M products and solves element-wise
+    // cuDSS hybrid settings of the linked SOE's solver (system ... -hybridMemoryMode 1), applied to matM,
+    // matAlpha and matA, which are factorized here rather than by the SOE's solver.
+    bool hybridMemoryMode = false;
+    std::vector<size_t> hybridDeviceMemoryLimits;
+    bool hybridExecuteMode = false;
     pinned_host_vector<double> h_state_cur;    // [U | Udot | Uddot]
     pinned_host_vector<double> h_state_prev;   // [Ut | Utdot | Utdotdot] step-start backup
     pinned_host_vector<double> h_state_alpha;  // [Ualpha | Ualphadot | Ualphadotdot]
@@ -328,6 +334,9 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         solver = CudaCsrMatrix::SolverConfig{};
         solver.precision = prec;
         solver.syncAfterSolve = false;
+        solver.hybridMemoryMode = hybridMemoryMode;
+        solver.hybridDeviceMemoryLimits = hybridDeviceMemoryLimits;
+        solver.hybridExecuteMode = hybridExecuteMode;
         exec.stream = stream;
         spmv.externalHandle = cusparseHandle;
         spmv.sharedPattern = sharedPattern;
@@ -488,6 +497,20 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         if (gpuRc == 0) {
             cudaSOE->syncIndicesToDevice();
             cudaSOE->ensureDeviceVectorSizes();
+            if (matM == nullptr) {
+                const CudaDirectSparseSolver *direct =
+                    dynamic_cast<const CudaDirectSparseSolver *>(cudaSOE->getCudaBcsrLinSolver());
+                if (direct != nullptr) {
+                    const CudaCsrMatrix::SolverConfig base = direct->makeSolverConfig(cudaSOE->getPrecision());
+                    hybridMemoryMode = base.hybridMemoryMode;
+                    hybridDeviceMemoryLimits = base.hybridDeviceMemoryLimits;
+                    hybridExecuteMode = base.hybridExecuteMode;
+                    if (hybridMemoryMode || hybridExecuteMode) {
+                        opserr << "CudaExplicitAlpha: cuDSS hybrid " << (hybridMemoryMode ? "memory" : "execute")
+                               << " mode from the linked system applies to the integrator factorizations\n";
+                    }
+                }
+            }
             ensureMatrices(cudaSOE->getPrecision());
             if (bindSharedStructure(cudaSOE) != 0)
                 gpuRc = -1;
