@@ -40,6 +40,8 @@
 #include <Element.h>
 #include <Node.h>
 #include <cstring>
+#include <cstdlib>
+#include <algorithm>
 
 #include "CudaCsrMatrix.h"
 #include "CudaDirectSparseSolver.h"
@@ -448,6 +450,34 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         }
         cudaSOE->syncAValuesToHost();
         const int *csr = cudaSOE->getHostCsrIndicesData();
+        if (std::getenv("OPS_MKR_DIAG_DEBUG") != nullptr) {
+            const double *v = cudaSOE->getHostAValuesData();
+            opserr << "CudaExplicitAlpha diag check: size " << size << " numCsrIndices " << cudaSOE->getNumCsrIndices()
+                   << " numValues(nnz) " << cudaSOE->getNumNonZeroValues() << " csr " << (csr ? "ok" : "null")
+                   << " values " << (v ? "ok" : "null") << "\n";
+            if (csr != nullptr && v != nullptr) {
+                int offNz = 0, zeroDiag = 0, missDiag = 0, shown = 0;
+                double maxOff = 0.0, maxDiag = 0.0;
+                for (int i = 0; i < size; ++i) {
+                    bool found = false;
+                    for (int k = csr[i]; k < csr[i + 1]; ++k) {
+                        const int j = csr[size + 1 + k];
+                        if (j == i) {
+                            found = true;
+                            if (v[k] == 0.0) ++zeroDiag;
+                            maxDiag = std::max(maxDiag, std::fabs(v[k]));
+                        } else if (v[k] != 0.0) {
+                            ++offNz;
+                            maxOff = std::max(maxOff, std::fabs(v[k]));
+                            if (shown++ < 5) opserr << "  off-diagonal (" << i << "," << j << ") = " << v[k] << "\n";
+                        }
+                    }
+                    if (!found) ++missDiag;
+                }
+                opserr << "  off-diagonal nonzeros " << offNz << " (max " << maxOff << "), zero diagonals " << zeroDiag
+                       << ", missing diagonals " << missDiag << ", max diagonal " << maxDiag << "\n";
+            }
+        }
         std::vector<double> diag;
         if (csr == nullptr ||
             !csrDiagonalOnly(size, csr, csr + size + 1, cudaSOE->getHostAValuesData(), diag)) {
