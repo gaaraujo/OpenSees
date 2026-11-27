@@ -458,7 +458,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         massDiagonal = true;
         static bool reported = false;
         if (!reported) {
-            opserr << "CudaExplicitAlpha: diagonal mass matrix; M products and solves are element-wise\n";
+            opserr << "CudaExplicitAlpha: diagonal mass matrix; M products and solves are element-wise and M is not factorized\n";
             reported = true;
         }
     }
@@ -568,7 +568,14 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         // Factorize M independently. Sharing alpha's symbolic factorization has
         // been observed to produce huge M^{-1} amplification under Auto penalties
         // at np>=4 even when ||M|| matches the working np=3 assemble.
-        if (gpuRc == 0) {
+        // A diagonal M is solved element-wise (solveM), so its factorization on the shared
+        // stiffness-type pattern is skipped; a factorization left from an earlier non-diagonal
+        // M is released.
+        if (gpuRc == 0 && massDiagonal) {
+            if (matM->getCuDSSBackend() != nullptr) {
+                matM->releaseFactorization();
+            }
+        } else if (gpuRc == 0) {
             if (!matM->isFactored()) {
                 if (matM->factorize(rhsM, solM, 1, nullptr) != 0) {
                     opserr << "ERROR CudaExplicitAlpha::formOperators - matM->factorize failed\n";
@@ -673,7 +680,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
     // a0 = M^{-1} R0. Host mirror refreshed.
     int applyStart(CudaExplicitAlpha *integrator, CudaBcsrLinSOE *cudaSOE) override
     {
-        if (matM == nullptr || !matM->isFactored()) {
+        if (matM == nullptr || (!massDiagonal && !matM->isFactored())) {
             return -1;
         }
         if (size > 0 && integrator->deviceMotionStale) {
@@ -697,7 +704,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         cudaSOE->syncBToDevice();
         void *b = cudaSOE->getDeviceB();
         T *w2 = thrust::raw_pointer_cast(d_w2.data());
-        if (matM == nullptr || !matM->isFactored()) {
+        if (matM == nullptr || (!massDiagonal && !matM->isFactored())) {
             return -3;
         }
         if (solveM(b, w2) != 0) {
