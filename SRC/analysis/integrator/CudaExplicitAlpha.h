@@ -46,6 +46,9 @@ public:
         double stiffnessFactor = 1.0;  // -stiffnessFactor s (see formEleTangent)
         bool generalMass = false;      // -generalMass: always solve with M (no diagonal-M path)
         bool noPredictorOverlap = false;  // -noPredictorOverlap: predictor only inside newStep
+        bool singleFactor = false;     // -singleFactor: factorize only A_alpha; iterate for A and M
+        double sfTol = 1.0e-12;        // -sfTol: relative residual of the -singleFactor iterations
+        int sfMaxIter = 200;           // -sfMaxIter: iteration cap of the A solve (5x for the M solve)
     };
 
     CudaExplicitAlpha();
@@ -85,6 +88,9 @@ protected:
     double stiffnessFactor;  // -stiffnessFactor (see formEleTangent)
     bool generalMass;        // -generalMass: no element-wise path for a diagonal M
     bool noPredictorOverlap;  // -noPredictorOverlap: no early predictor launch at the end of update()
+    bool singleFactor;   // -singleFactor: one cuDSS factorization (A_alpha); FGMRES for A and M
+    double sfTol;
+    int sfMaxIter;
     bool incrementalAccel;
     bool useAlphaCloseCheck;
     bool initAccel;     // -initAccel: start from the equilibrium acceleration M a0 = p - C v0 - f

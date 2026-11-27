@@ -51,6 +51,9 @@
 #include <cusparse.h>
 #include <thrust/device_vector.h>
 #include <thrust/memory.h>
+#include <thrust/inner_product.h>
+#include <thrust/execution_policy.h>
+#include <functional>
 #include <vector>
 
 using thrust::raw_pointer_cast;
@@ -128,6 +131,40 @@ __global__ void kernelDiagDiv(int n, const T *d, const T *b, T *y)
     }
 }
 
+// -singleFactor helpers: y = a*x; r = b - w; dinv = 1/diag(M) from the device CSR of M.
+template<typename T>
+__global__ void kernelScaleCopy(int n, T a, const T *x, T *y)
+{
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        y[i] = a * x[i];
+    }
+}
+
+template<typename T>
+__global__ void kernelSub(int n, const T *b, const T *w, T *r)
+{
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        r[i] = b[i] - w[i];
+    }
+}
+
+template<typename T>
+__global__ void kernelDiagInvFromCsr(int n, const int *rowPtr, const int *colIdx, const T *values, T *dinv)
+{
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        T d = static_cast<T>(0.0);
+        for (int k = rowPtr[i]; k < rowPtr[i + 1]; ++k) {
+            if (colIdx[k] == i) {
+                d = values[k];
+            }
+        }
+        dinv[i] = (d != static_cast<T>(0.0)) ? static_cast<T>(1.0) / d : static_cast<T>(1.0);
+    }
+}
+
 // Diagonal of a CSR matrix whose off-diagonal stored entries are all exactly zero and whose diagonal
 // entries are all present and non-zero (a lumped mass matrix); false otherwise. One pass over nnz.
 static bool csrDiagonalOnly(int n, const int *rowPtr, const int *colIdx, const double *values,
@@ -191,6 +228,8 @@ struct CudaExplicitAlpha::ImplBase {
     virtual int formUnbalance(CudaBcsrLinSOE *cudaSOE) = 0;
     virtual int updateState(CudaBcsrLinSOE *cudaSOE, bool incrementalAccel) = 0;
     virtual int applyStart(CudaExplicitAlpha *integrator, CudaBcsrLinSOE *cudaSOE) = 0;
+    // -singleFactor: route the next SOE solve (A x = b) to the integrator's FGMRES (rank 0).
+    virtual void armSingleFactorSolve(CudaBcsrLinSOE *cudaSOE, double alphaM, bool alphaClose) = 0;
     virtual void zeroState() = 0;
     virtual int getSize() const = 0;
 };
@@ -213,6 +252,23 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
     bool hybridMemoryMode = false;
     std::vector<size_t> hybridDeviceMemoryLimits;
     bool hybridExecuteMode = false;
+    // -singleFactor: only matAlpha is factorized. The SOE solve with A uses FGMRES preconditioned by
+    // matAlpha's factors (A = alphaF*alpha + (alphaM - alphaF)*M, so alpha^{-1}A has eigenvalues in
+    // [alphaF, alphaM] for SPD operators); solves with M use FGMRES with a Jacobi preconditioner.
+    bool singleFactor = false;
+    double sfTol = 1.0e-12;
+    int sfMaxIterA = 200;
+    int sfMaxIterM = 1000;
+    int sfRestartA = 30;
+    int sfRestartM = 50;
+    double sfAlphaM = 1.0;
+    bool sfAlphaClose = false;
+    bool sfLogAll = false;
+    thrust::device_vector<T> d_invMassDiag;            // Jacobi preconditioner of M
+    std::vector<thrust::device_vector<T>> kV, kZ;      // FGMRES bases (separate, aligned buffers)
+    thrust::device_vector<T> kW, kR;
+    long sfCountA = 0, sfCountM = 0;
+    int sfMinItA = 1 << 30, sfMaxItA = -1, sfMinItM = 1 << 30, sfMaxItM = -1;
     pinned_host_vector<double> h_state_cur;    // [U | Udot | Uddot]
     pinned_host_vector<double> h_state_prev;   // [Ut | Utdot | Utdotdot] step-start backup
     pinned_host_vector<double> h_state_alpha;  // [Ualpha | Ualphadot | Ualphadotdot]
@@ -421,6 +477,197 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         return 0;
     }
 
+    // ---- -singleFactor: FGMRES (right-preconditioned, restarted, x0 = 0) on the integrator stream ----
+    double sfDot(const T *a, const T *b) const
+    {
+        return static_cast<double>(thrust::inner_product(thrust::cuda::par.on(stream), thrust::device_pointer_cast(a),
+                                                         thrust::device_pointer_cast(a) + size,
+                                                         thrust::device_pointer_cast(b), static_cast<T>(0.0)));
+    }
+    double sfNorm(const T *a) const { return std::sqrt(sfDot(a, a)); }
+    void sfAxpy(double a, const T *x, T *y) const
+    {
+        kernelAxpy<<<gridBlocks(size), 256, 0, stream>>>(size, static_cast<T>(a), x, y);
+    }
+    void sfScale(double a, const T *x, T *y) const
+    {
+        kernelScaleCopy<<<gridBlocks(size), 256, 0, stream>>>(size, static_cast<T>(a), x, y);
+    }
+    void sfEnsureKrylov(int m)
+    {
+        const std::size_t n = static_cast<std::size_t>(size);
+        if (static_cast<int>(kV.size()) < m + 1) {
+            kV.resize(m + 1);
+        }
+        if (static_cast<int>(kZ.size()) < m) {
+            kZ.resize(m);
+        }
+        for (auto &v : kV) {
+            if (v.size() != n) v.assign(n, static_cast<T>(0.0));
+        }
+        for (auto &v : kZ) {
+            if (v.size() != n) v.assign(n, static_cast<T>(0.0));
+        }
+        if (kW.size() != n) kW.assign(n, static_cast<T>(0.0));
+        if (kR.size() != n) kR.assign(n, static_cast<T>(0.0));
+    }
+
+    // Solves Op x = b. Returns 0 if ||b - Op x|| <= tol ||b|| (GMRES estimate), 1 if not converged
+    // within maxIter, < 0 on an operator failure or a non-finite residual.
+    int sfFgmres(const std::function<int(const T *, T *)> &applyOp, const std::function<int(const T *, T *)> &applyPrec,
+                 const T *b, T *x, int restart, int maxIter, int &iters, double &relres)
+    {
+        sfEnsureKrylov(restart);
+        T *r = raw_pointer_cast(kR.data());
+        T *w = raw_pointer_cast(kW.data());
+        const std::size_t bytes = static_cast<std::size_t>(size) * sizeof(T);
+        cudaMemcpyAsync(r, b, bytes, cudaMemcpyDeviceToDevice, stream);
+        cudaMemsetAsync(x, 0, bytes, stream);
+        iters = 0;
+        relres = 0.0;
+        const double bnorm = sfNorm(r);
+        if (!std::isfinite(bnorm)) {
+            return -4;
+        }
+        if (bnorm == 0.0) {
+            return 0;
+        }
+        const int ld = restart + 1;
+        std::vector<double> H(static_cast<std::size_t>(ld) * restart), cs(restart), sn(restart), g(ld), y(restart);
+        auto h = [&](int i, int j) -> double & { return H[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * ld]; };
+        double beta = bnorm;
+        while (true) {
+            sfScale(1.0 / beta, r, raw_pointer_cast(kV[0].data()));
+            std::fill(g.begin(), g.end(), 0.0);
+            g[0] = beta;
+            int k = 0;
+            bool done = false;
+            for (int j = 0; j < restart; ++j) {
+                T *vj = raw_pointer_cast(kV[j].data());
+                T *zj = raw_pointer_cast(kZ[j].data());
+                if (applyPrec(vj, zj) != 0) return -2;
+                if (applyOp(zj, w) != 0) return -3;
+                for (int i = 0; i <= j; ++i) {  // modified Gram-Schmidt
+                    const T *vi = raw_pointer_cast(kV[i].data());
+                    const double hij = sfDot(w, vi);
+                    h(i, j) = hij;
+                    sfAxpy(-hij, vi, w);
+                }
+                const double hn = sfNorm(w);
+                h(j + 1, j) = hn;
+                if (hn > 0.0) {
+                    sfScale(1.0 / hn, w, raw_pointer_cast(kV[j + 1].data()));
+                }
+                for (int i = 0; i < j; ++i) {  // previous Givens rotations
+                    const double t = cs[i] * h(i, j) + sn[i] * h(i + 1, j);
+                    h(i + 1, j) = -sn[i] * h(i, j) + cs[i] * h(i + 1, j);
+                    h(i, j) = t;
+                }
+                const double den = std::hypot(h(j, j), h(j + 1, j));
+                cs[j] = (den > 0.0) ? h(j, j) / den : 1.0;
+                sn[j] = (den > 0.0) ? h(j + 1, j) / den : 0.0;
+                h(j, j) = den;
+                h(j + 1, j) = 0.0;
+                g[j + 1] = -sn[j] * g[j];
+                g[j] = cs[j] * g[j];
+                ++iters;
+                k = j + 1;
+                relres = std::fabs(g[j + 1]) / bnorm;
+                if (!std::isfinite(relres)) return -4;
+                if (relres <= sfTol || iters >= maxIter || hn == 0.0) {
+                    done = true;
+                    break;
+                }
+            }
+            for (int i = k - 1; i >= 0; --i) {  // back substitution, x += Z y
+                double s = g[i];
+                for (int l = i + 1; l < k; ++l) s -= h(i, l) * y[l];
+                y[i] = (h(i, i) != 0.0) ? s / h(i, i) : 0.0;
+            }
+            for (int i = 0; i < k; ++i) {
+                sfAxpy(y[i], raw_pointer_cast(kZ[i].data()), x);
+            }
+            if (done) break;
+            if (applyOp(x, w) != 0) return -3;  // restart: r = b - Op x
+            kernelSub<<<gridBlocks(size), 256, 0, stream>>>(size, b, w, r);
+            beta = sfNorm(r);
+            relres = beta / bnorm;
+            if (!std::isfinite(relres)) return -4;
+            if (relres <= sfTol) break;
+        }
+        return (relres <= sfTol) ? 0 : 1;
+    }
+
+    void sfReport(const char *what, long count, int it, double rr, int &mn, int &mx)
+    {
+        const bool extreme = it < mn || it > mx;
+        mn = std::min(mn, it);
+        mx = std::max(mx, it);
+        if (sfLogAll || count <= 3 || extreme) {
+            opserr << "CudaExplicitAlpha -singleFactor: " << what << " solve " << count << " iterations " << it
+                   << " relres " << rr << " (range so far " << mn << "-" << mx << ")\n";
+        }
+    }
+
+    // y = M^{-1} b by FGMRES with Jacobi preconditioning.
+    int sfSolveM(const void *b, T *y)
+    {
+        const T *dinv = raw_pointer_cast(d_invMassDiag.data());
+        auto op = [&](const T *x, T *out) { return matM->spmv(x, out); };
+        auto prec = [&](const T *x, T *out) {
+            kernelDiagMul<<<gridBlocks(size), 256, 0, stream>>>(size, dinv, x, out);
+            return 0;
+        };
+        int it = 0;
+        double rr = 0.0;
+        const int rc = sfFgmres(op, prec, static_cast<const T *>(b), y, sfRestartM, sfMaxIterM, it, rr);
+        sfReport("M", ++sfCountM, it, rr, sfMinItM, sfMaxItM);
+        if (rc != 0) {
+            opserr << "ERROR CudaExplicitAlpha -singleFactor: M solve did not converge (rc " << rc << ", " << it
+                   << " iterations, relres " << rr << ")\n";
+            return -1;
+        }
+        return 0;
+    }
+
+    // x = A^{-1} b: FGMRES preconditioned by matAlpha's cuDSS factors (A = alphaM*M when alphaF ~ alphaM).
+    int sfSolveA(const void *b, void *xv)
+    {
+        T *x = static_cast<T *>(xv);
+        if (sfAlphaClose) {
+            if (sfSolveM(b, x) != 0) return -1;
+            sfScale(1.0 / sfAlphaM, x, x);
+            return 0;
+        }
+        auto op = [&](const T *z, T *out) { return matA->spmv(z, out); };
+        auto prec = [&](const T *v, T *out) { return matAlpha->solve(const_cast<T *>(v), out, 1); };
+        int it = 0;
+        double rr = 0.0;
+        const int rc = sfFgmres(op, prec, static_cast<const T *>(b), x, sfRestartA, sfMaxIterA, it, rr);
+        sfReport("A", ++sfCountA, it, rr, sfMinItA, sfMaxItA);
+        if (rc != 0) {
+            opserr << "ERROR CudaExplicitAlpha -singleFactor: A solve did not converge (rc " << rc << ", " << it
+                   << " iterations, relres " << rr << ")\n";
+            return -1;
+        }
+        return 0;
+    }
+
+    static int sfSolveThunk(void *ctx, const void *b, void *x)
+    {
+        return static_cast<ImplT<T> *>(ctx)->sfSolveA(b, x);
+    }
+
+    void armSingleFactorSolve(CudaBcsrLinSOE *cudaSOE, double alphaM, bool alphaClose) override
+    {
+        if (!singleFactor || cudaSOE == nullptr) {
+            return;
+        }
+        sfAlphaM = alphaM;
+        sfAlphaClose = alphaClose;
+        cudaSOE->setExternalSolve(&ImplT<T>::sfSolveThunk, this);
+    }
+
     int applyM(const T *x, T *y)
     {
         if (massDiagonal) {
@@ -437,6 +684,9 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
             kernelDiagDiv<<<gridBlocks(size), 256, 0, stream>>>(size, raw_pointer_cast(d_massDiag.data()),
                                                                 static_cast<const T *>(b), y);
             return 0;
+        }
+        if (singleFactor) {
+            return sfSolveM(b, y);
         }
         return matM->solve(b, y);
     }
@@ -510,6 +760,16 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         int gpuRc = 0;
 
         ensureAlphaBuffers(numRhs);
+        if (integrator->singleFactor && !singleFactor) {
+            opserr << "CudaExplicitAlpha: -singleFactor: only the alpha operator is factorized; FGMRES for A "
+                      "(preconditioned by it) and M (Jacobi), relative tolerance "
+                   << integrator->sfTol << "\n";
+        }
+        singleFactor = integrator->singleFactor;
+        sfTol = integrator->sfTol;
+        sfMaxIterA = integrator->sfMaxIter;
+        sfMaxIterM = 5 * integrator->sfMaxIter;
+        sfLogAll = std::getenv("OPS_MKR_SF_LOG") != nullptr;
 
         void *rhsM = thrust::raw_pointer_cast(d_alphaRhs.data());
         void *solM = thrust::raw_pointer_cast(d_w2.data());
@@ -601,9 +861,16 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         // A diagonal M is solved element-wise (solveM), so its factorization on the shared
         // stiffness-type pattern is skipped; a factorization left from an earlier non-diagonal
         // M is released.
-        if (gpuRc == 0 && massDiagonal) {
+        if (gpuRc == 0 && (massDiagonal || singleFactor)) {
             if (matM->getCuDSSBackend() != nullptr) {
                 matM->releaseFactorization();
+            }
+            if (singleFactor && !massDiagonal) {
+                d_invMassDiag.resize(static_cast<std::size_t>(size));
+                kernelDiagInvFromCsr<<<gridBlocks(size), 256, 0, stream>>>(
+                    size, cudaSOE->getDeviceRowPtrs(), cudaSOE->getDeviceColIndices(),
+                    static_cast<const T *>(matM->getValues()), raw_pointer_cast(d_invMassDiag.data()));
+                cudaCheckError(cudaGetLastError(), "-singleFactor Jacobi diagonal of M");
             }
         } else if (gpuRc == 0) {
             if (!matM->isFactored()) {
@@ -710,7 +977,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
     // a0 = M^{-1} R0. Host mirror refreshed.
     int applyStart(CudaExplicitAlpha *integrator, CudaBcsrLinSOE *cudaSOE) override
     {
-        if (matM == nullptr || (!massDiagonal && !matM->isFactored())) {
+        if (matM == nullptr || (!massDiagonal && !singleFactor && !matM->isFactored())) {
             return -1;
         }
         if (size > 0 && integrator->deviceMotionStale) {
@@ -734,7 +1001,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         cudaSOE->syncBToDevice();
         void *b = cudaSOE->getDeviceB();
         T *w2 = thrust::raw_pointer_cast(d_w2.data());
-        if (matM == nullptr || (!massDiagonal && !matM->isFactored())) {
+        if (matM == nullptr || (!massDiagonal && !singleFactor && !matM->isFactored())) {
             return -3;
         }
         if (solveM(b, w2) != 0) {
@@ -888,6 +1155,22 @@ bool parseCudaExplicitAlphaOptions(CudaExplicitAlpha::Options &opts)
             opts.generalMass = true;
         } else if (strcmp(tok, "-noPredictorOverlap") == 0) {
             opts.noPredictorOverlap = true;
+        } else if (strcmp(tok, "-singleFactor") == 0) {
+            opts.singleFactor = true;
+        } else if (strcmp(tok, "-sfTol") == 0) {
+            int one = 1;
+            if (OPS_GetNumRemainingInputArgs() < 1 || OPS_GetDoubleInput(&one, &opts.sfTol) != 0 ||
+                !(opts.sfTol > 0.0)) {
+                opserr << "WARNING CudaExplicitAlpha family - -sfTol needs a positive value\n";
+                return false;
+            }
+        } else if (strcmp(tok, "-sfMaxIter") == 0) {
+            int one = 1;
+            if (OPS_GetNumRemainingInputArgs() < 1 || OPS_GetIntInput(&one, &opts.sfMaxIter) != 0 ||
+                opts.sfMaxIter < 1) {
+                opserr << "WARNING CudaExplicitAlpha family - -sfMaxIter needs a positive integer\n";
+                return false;
+            }
         } else if (strcmp(tok, "-stiffnessFactor") == 0) {
             int one = 1;
             if (OPS_GetNumRemainingInputArgs() < 1 || OPS_GetDoubleInput(&one, &opts.stiffnessFactor) != 0 ||
@@ -899,7 +1182,7 @@ bool parseCudaExplicitAlphaOptions(CudaExplicitAlpha::Options &opts)
             opserr << "WARNING CudaExplicitAlpha family - unknown flag " << tok
                    << "; want <-updateElemDisp> <-incrementalAccel> <-alphaCloseCheck> <-initAccel>"
                       " <-noSecondPass> <-tangentAtStart> <-stiffnessFactor s> <-generalMass>"
-                      " <-noPredictorOverlap>\n";
+                      " <-noPredictorOverlap> <-singleFactor> <-sfTol tol> <-sfMaxIter n>\n";
             return false;
         }
     }
@@ -1014,6 +1297,9 @@ CudaExplicitAlpha::CudaExplicitAlpha(int classTag, double _alphaF, double _alpha
       stiffnessFactor(opts.stiffnessFactor),
       generalMass(opts.generalMass),
       noPredictorOverlap(opts.noPredictorOverlap),
+      singleFactor(opts.singleFactor),
+      sfTol(opts.sfTol),
+      sfMaxIter(opts.sfMaxIter),
       incrementalAccel(opts.incrementalAccel),
       useAlphaCloseCheck(opts.useAlphaCloseCheck),
       initAccel(opts.initAccel),
@@ -1478,6 +1764,9 @@ int CudaExplicitAlpha::formUnbalance()
                 cudaSOE->setBPrimaryLocation(CudaBcsrLinSOE::DataLocation::Host);
                 rc = m_impl->formUnbalance(cudaSOE);
             }
+            if (rc == 0 && m_impl != nullptr) {
+                m_impl->armSingleFactorSolve(cudaSOE, alphaM, areAlphaMFClose());
+            }
         }
 
         status(0) = (rc == 0) ? 1.0 : -1.0;
@@ -1491,11 +1780,21 @@ int CudaExplicitAlpha::formUnbalance()
     }
 
     if (areAlphaMFClose()) {
-        return 0;  // serial: B already holds Phat; primary SOE has A = alphaM*M
+        // serial: B already holds Phat; primary SOE has A = alphaM*M
+        if (singleFactor && m_impl != nullptr) {
+            cudaSOE->setBPrimaryLocation(CudaBcsrLinSOE::DataLocation::Host);
+            cudaSOE->syncBToDevice();
+            m_impl->armSingleFactorSolve(cudaSOE, alphaM, true);
+        }
+        return 0;
     }
     if (m_impl == nullptr)
         return -1;
-    return m_impl->formUnbalance(cudaSOE);
+    const int rc = m_impl->formUnbalance(cudaSOE);
+    if (rc == 0) {
+        m_impl->armSingleFactorSolve(cudaSOE, alphaM, false);
+    }
+    return rc;
 }
 
 int CudaExplicitAlpha::update(const Vector &aiPlusOne)
