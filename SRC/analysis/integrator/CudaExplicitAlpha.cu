@@ -279,6 +279,9 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
     thrust::device_vector<T> kW, kR;
     bool sfFgmresM = false;                            // M solve by FGMRES (default: Jacobi-preconditioned CG)
     thrust::device_vector<T> cgR, cgZ, cgP, cgQ;       // CG work vectors of the M solve
+    bool sfWarmStart = false;                          // -sfWarmStart: previous solution as initial guess
+    thrust::device_vector<T> sfPrevM, sfPrevA;
+    bool sfHavePrevM = false, sfHavePrevA = false;
     long sfCountA = 0, sfCountM = 0;
     int sfMinItA = 1 << 30, sfMaxItA = -1, sfMinItM = 1 << 30, sfMaxItM = -1;
     pinned_host_vector<double> h_state_cur;    // [U | Udot | Uddot]
@@ -524,30 +527,41 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         if (kR.size() != n) kR.assign(n, static_cast<T>(0.0));
     }
 
-    // Solves Op x = b. Returns 0 if ||b - Op x|| <= tol ||b|| (GMRES estimate), 1 if not converged
-    // within maxIter, < 0 on an operator failure or a non-finite residual.
+    // Solves Op x = b from x0 (zero when x0 is null; -sfWarmStart passes the previous solution of the same
+    // operator). Returns 0 if ||b - Op x|| <= tol ||b|| (GMRES estimate), 1 if not converged within maxIter,
+    // < 0 on an operator failure or a non-finite residual.
     int sfFgmres(const std::function<int(const T *, T *)> &applyOp, const std::function<int(const T *, T *)> &applyPrec,
-                 const T *b, T *x, int restart, int maxIter, int &iters, double &relres)
+                 const T *b, T *x, int restart, int maxIter, int &iters, double &relres, const T *x0 = nullptr)
     {
         sfEnsureKrylov(restart);
         T *r = raw_pointer_cast(kR.data());
         T *w = raw_pointer_cast(kW.data());
         const std::size_t bytes = static_cast<std::size_t>(size) * sizeof(T);
-        cudaMemcpyAsync(r, b, bytes, cudaMemcpyDeviceToDevice, stream);
-        cudaMemsetAsync(x, 0, bytes, stream);
         iters = 0;
         relres = 0.0;
-        const double bnorm = sfNorm(r);
+        const double bnorm = sfNorm(b);
         if (!std::isfinite(bnorm)) {
             return -4;
         }
         if (bnorm == 0.0) {
+            cudaMemsetAsync(x, 0, bytes, stream);
             return 0;
+        }
+        if (x0 != nullptr) {
+            cudaMemcpyAsync(x, x0, bytes, cudaMemcpyDeviceToDevice, stream);
+            if (applyOp(x, w) != 0) return -3;
+            kernelSub<<<gridBlocks(size), 256, 0, stream>>>(size, b, w, r);
+        } else {
+            cudaMemcpyAsync(r, b, bytes, cudaMemcpyDeviceToDevice, stream);
+            cudaMemsetAsync(x, 0, bytes, stream);
         }
         const int ld = restart + 1;
         std::vector<double> H(static_cast<std::size_t>(ld) * restart), cs(restart), sn(restart), g(ld), y(restart);
         auto h = [&](int i, int j) -> double & { return H[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * ld]; };
-        double beta = bnorm;
+        double beta = (x0 != nullptr) ? sfNorm(r) : bnorm;
+        relres = beta / bnorm;
+        if (!std::isfinite(relres)) return -4;
+        if (relres <= sfTol) return 0;
         while (true) {
             sfScale(1.0 / beta, r, raw_pointer_cast(kV[0].data()));
             std::fill(g.begin(), g.end(), 0.0);
@@ -625,7 +639,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
     // definite), x0 = 0. Stops when the recursive residual satisfies ||r|| <= tol ||b||, then recomputes
     // the true residual b - M x once; relres returns the true one. Returns 0 if the true residual meets
     // the tolerance, 1 if not converged within maxIter, < 0 on an operator failure or non-finite values.
-    int sfPcgM(const T *b, T *x, int maxIter, int &iters, double &relres)
+    int sfPcgM(const T *b, T *x, int maxIter, int &iters, double &relres, const T *x0 = nullptr)
     {
         const std::size_t n = static_cast<std::size_t>(size);
         for (auto *v : {&cgR, &cgZ, &cgP, &cgQ}) {
@@ -638,13 +652,25 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         const T *dinv = raw_pointer_cast(d_invMassDiag.data());
         const std::size_t bytes = n * sizeof(T);
         const int grid = gridBlocks(size);
-        cudaMemcpyAsync(r, b, bytes, cudaMemcpyDeviceToDevice, stream);
-        cudaMemsetAsync(x, 0, bytes, stream);
         iters = 0;
         relres = 0.0;
-        const double bnorm = sfNorm(r);
+        const double bnorm = sfNorm(b);
         if (!std::isfinite(bnorm)) return -4;
-        if (bnorm == 0.0) return 0;
+        if (bnorm == 0.0) {
+            cudaMemsetAsync(x, 0, bytes, stream);
+            return 0;
+        }
+        if (x0 != nullptr) {  // warm start: r = b - M x0
+            cudaMemcpyAsync(x, x0, bytes, cudaMemcpyDeviceToDevice, stream);
+            if (matM->spmv(x, q) != 0) return -3;
+            kernelSub<<<grid, 256, 0, stream>>>(size, b, q, r);
+            relres = sfNorm(r) / bnorm;
+            if (!std::isfinite(relres)) return -4;
+            if (relres <= sfTol) return 0;
+        } else {
+            cudaMemcpyAsync(r, b, bytes, cudaMemcpyDeviceToDevice, stream);
+            cudaMemsetAsync(x, 0, bytes, stream);
+        }
         kernelDiagMul<<<grid, 256, 0, stream>>>(size, dinv, r, z);
         cudaMemcpyAsync(p, z, bytes, cudaMemcpyDeviceToDevice, stream);
         double rz = sfDot(r, z);
@@ -678,8 +704,9 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         int it = 0;
         double rr = 0.0;
         int rc = 0;
+        const T *x0 = sfWarmStartPtr(sfPrevM, sfHavePrevM, static_cast<const T *>(b), y);
         if (!sfFgmresM) {
-            rc = sfPcgM(static_cast<const T *>(b), y, sfMaxIterM, it, rr);
+            rc = sfPcgM(static_cast<const T *>(b), y, sfMaxIterM, it, rr, x0);
         } else {
             const T *dinv = raw_pointer_cast(d_invMassDiag.data());
             auto op = [&](const T *x, T *out) { return matM->spmv(x, out); };
@@ -687,7 +714,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
                 kernelDiagMul<<<gridBlocks(size), 256, 0, stream>>>(size, dinv, x, out);
                 return 0;
             };
-            rc = sfFgmres(op, prec, static_cast<const T *>(b), y, sfRestartM, sfMaxIterM, it, rr);
+            rc = sfFgmres(op, prec, static_cast<const T *>(b), y, sfRestartM, sfMaxIterM, it, rr, x0);
         }
         sfReport("M", ++sfCountM, it, rr, sfMinItM, sfMaxItM);
         if (rc != 0) {
@@ -695,7 +722,27 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
                    << " iterations, relres " << rr << ")\n";
             return -1;
         }
+        sfKeepSolution(sfPrevM, sfHavePrevM, y);
         return 0;
+    }
+
+    // -sfWarmStart: the previous solution of the same operator is the initial guess, unless the output
+    // aliases the right-hand side (copying x0 into it would overwrite b).
+    const T *sfWarmStartPtr(thrust::device_vector<T> &prev, bool have, const T *b, const T *x) const
+    {
+        if (!sfWarmStart || !have || static_cast<const void *>(b) == static_cast<const void *>(x) ||
+            prev.size() != static_cast<std::size_t>(size)) {
+            return nullptr;
+        }
+        return raw_pointer_cast(prev.data());
+    }
+    void sfKeepSolution(thrust::device_vector<T> &prev, bool &have, const T *x)
+    {
+        if (!sfWarmStart) return;
+        const std::size_t n = static_cast<std::size_t>(size);
+        if (prev.size() != n) prev.resize(n);
+        cudaMemcpyAsync(raw_pointer_cast(prev.data()), x, n * sizeof(T), cudaMemcpyDeviceToDevice, stream);
+        have = true;
     }
 
     // x = A^{-1} b: FGMRES preconditioned by matAlpha's cuDSS factors (A = alphaM*M when alphaF ~ alphaM).
@@ -711,13 +758,15 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         auto prec = [&](const T *v, T *out) { return matAlpha->solve(const_cast<T *>(v), out, 1); };
         int it = 0;
         double rr = 0.0;
-        const int rc = sfFgmres(op, prec, static_cast<const T *>(b), x, sfRestartA, sfMaxIterA, it, rr);
+        const T *x0 = sfWarmStartPtr(sfPrevA, sfHavePrevA, static_cast<const T *>(b), x);
+        const int rc = sfFgmres(op, prec, static_cast<const T *>(b), x, sfRestartA, sfMaxIterA, it, rr, x0);
         sfReport("A", ++sfCountA, it, rr, sfMinItA, sfMaxItA);
         if (rc != 0) {
             opserr << "ERROR CudaExplicitAlpha -singleFactor: A solve did not converge (rc " << rc << ", " << it
                    << " iterations, relres " << rr << ")\n";
             return -1;
         }
+        sfKeepSolution(sfPrevA, sfHavePrevA, x);
         return 0;
     }
 
@@ -838,6 +887,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         sfMaxIterA = integrator->sfMaxIter;
         sfMaxIterM = 5 * integrator->sfMaxIter;
         sfFgmresM = integrator->sfFgmresM;
+        sfWarmStart = integrator->sfWarmStart;
         sfLogAll = std::getenv("OPS_MKR_SF_LOG") != nullptr;
 
         void *rhsM = thrust::raw_pointer_cast(d_alphaRhs.data());
@@ -1235,6 +1285,8 @@ bool parseCudaExplicitAlphaOptions(CudaExplicitAlpha::Options &opts)
             }
         } else if (strcmp(tok, "-sfFgmresM") == 0) {
             opts.sfFgmresM = true;
+        } else if (strcmp(tok, "-sfWarmStart") == 0) {
+            opts.sfWarmStart = true;
         } else if (strcmp(tok, "-sfMaxIter") == 0) {
             int one = 1;
             if (OPS_GetNumRemainingInputArgs() < 1 || OPS_GetIntInput(&one, &opts.sfMaxIter) != 0 ||
@@ -1253,7 +1305,7 @@ bool parseCudaExplicitAlphaOptions(CudaExplicitAlpha::Options &opts)
             opserr << "WARNING CudaExplicitAlpha family - unknown flag " << tok
                    << "; want <-updateElemDisp> <-incrementalAccel> <-alphaCloseCheck> <-initAccel>"
                       " <-noSecondPass> <-tangentAtStart> <-stiffnessFactor s> <-generalMass>"
-                      " <-noPredictorOverlap> <-singleFactor> <-sfTol tol> <-sfMaxIter n> <-sfFgmresM>\n";
+                      " <-noPredictorOverlap> <-singleFactor> <-sfTol tol> <-sfMaxIter n> <-sfFgmresM> <-sfWarmStart>\n";
             return false;
         }
     }
@@ -1372,6 +1424,7 @@ CudaExplicitAlpha::CudaExplicitAlpha(int classTag, double _alphaF, double _alpha
       sfTol(opts.sfTol),
       sfMaxIter(opts.sfMaxIter),
       sfFgmresM(opts.sfFgmresM),
+      sfWarmStart(opts.sfWarmStart),
       incrementalAccel(opts.incrementalAccel),
       useAlphaCloseCheck(opts.useAlphaCloseCheck),
       initAccel(opts.initAccel),

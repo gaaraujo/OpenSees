@@ -50,6 +50,7 @@ public:
         double sfTol = 1.0e-12;        // -sfTol: relative residual of the -singleFactor iterations
         int sfMaxIter = 200;           // -sfMaxIter: iteration cap of the A solve (5x for the M solve)
         bool sfFgmresM = false;        // -sfFgmresM: M solve by FGMRES instead of Jacobi-preconditioned CG
+        bool sfWarmStart = false;      // -sfWarmStart: previous solution of each operator as initial guess
     };
 
     CudaExplicitAlpha();
@@ -93,6 +94,7 @@ protected:
     double sfTol;
     int sfMaxIter;
     bool sfFgmresM;
+    bool sfWarmStart;
     bool incrementalAccel;
     bool useAlphaCloseCheck;
     bool initAccel;     // -initAccel: start from the equilibrium acceleration M a0 = p - C v0 - f
