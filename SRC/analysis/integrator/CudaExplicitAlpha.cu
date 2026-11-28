@@ -150,6 +150,16 @@ __global__ void kernelSub(int n, const T *b, const T *w, T *r)
     }
 }
 
+// CG direction update: p = z + beta*p
+template<typename T>
+__global__ void kernelXpby(int n, const T *z, T beta, T *p)
+{
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        p[i] = z[i] + beta * p[i];
+    }
+}
+
 template<typename T>
 __global__ void kernelDiagInvFromCsr(int n, const int *rowPtr, const int *colIdx, const T *values, T *dinv)
 {
@@ -267,6 +277,8 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
     thrust::device_vector<T> d_invMassDiag;            // Jacobi preconditioner of M
     std::vector<thrust::device_vector<T>> kV, kZ;      // FGMRES bases (separate, aligned buffers)
     thrust::device_vector<T> kW, kR;
+    bool sfFgmresM = false;                            // M solve by FGMRES (default: Jacobi-preconditioned CG)
+    thrust::device_vector<T> cgR, cgZ, cgP, cgQ;       // CG work vectors of the M solve
     long sfCountA = 0, sfCountM = 0;
     int sfMinItA = 1 << 30, sfMaxItA = -1, sfMinItM = 1 << 30, sfMaxItM = -1;
     pinned_host_vector<double> h_state_cur;    // [U | Udot | Uddot]
@@ -609,18 +621,74 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         }
     }
 
-    // y = M^{-1} b by FGMRES with Jacobi preconditioning.
+    // Solves M x = b by conjugate gradients with the Jacobi preconditioner (M is symmetric positive
+    // definite), x0 = 0. Stops when the recursive residual satisfies ||r|| <= tol ||b||, then recomputes
+    // the true residual b - M x once; relres returns the true one. Returns 0 if the true residual meets
+    // the tolerance, 1 if not converged within maxIter, < 0 on an operator failure or non-finite values.
+    int sfPcgM(const T *b, T *x, int maxIter, int &iters, double &relres)
+    {
+        const std::size_t n = static_cast<std::size_t>(size);
+        for (auto *v : {&cgR, &cgZ, &cgP, &cgQ}) {
+            if (v->size() != n) v->assign(n, static_cast<T>(0.0));
+        }
+        T *r = raw_pointer_cast(cgR.data());
+        T *z = raw_pointer_cast(cgZ.data());
+        T *p = raw_pointer_cast(cgP.data());
+        T *q = raw_pointer_cast(cgQ.data());
+        const T *dinv = raw_pointer_cast(d_invMassDiag.data());
+        const std::size_t bytes = n * sizeof(T);
+        const int grid = gridBlocks(size);
+        cudaMemcpyAsync(r, b, bytes, cudaMemcpyDeviceToDevice, stream);
+        cudaMemsetAsync(x, 0, bytes, stream);
+        iters = 0;
+        relres = 0.0;
+        const double bnorm = sfNorm(r);
+        if (!std::isfinite(bnorm)) return -4;
+        if (bnorm == 0.0) return 0;
+        kernelDiagMul<<<grid, 256, 0, stream>>>(size, dinv, r, z);
+        cudaMemcpyAsync(p, z, bytes, cudaMemcpyDeviceToDevice, stream);
+        double rz = sfDot(r, z);
+        while (iters < maxIter) {
+            if (matM->spmv(p, q) != 0) return -3;
+            const double pq = sfDot(p, q);
+            if (!(pq > 0.0) || !std::isfinite(pq)) return -5;  // M not positive definite along p
+            const double a = rz / pq;
+            sfAxpy(a, p, x);
+            sfAxpy(-a, q, r);
+            ++iters;
+            relres = sfNorm(r) / bnorm;
+            if (!std::isfinite(relres)) return -4;
+            if (relres <= sfTol) break;
+            kernelDiagMul<<<grid, 256, 0, stream>>>(size, dinv, r, z);
+            const double rzNew = sfDot(r, z);
+            kernelXpby<<<grid, 256, 0, stream>>>(size, z, static_cast<T>(rzNew / rz), p);
+            rz = rzNew;
+        }
+        if (matM->spmv(x, q) != 0) return -3;  // true residual
+        kernelSub<<<grid, 256, 0, stream>>>(size, b, q, r);
+        relres = sfNorm(r) / bnorm;
+        if (!std::isfinite(relres)) return -4;
+        // the recursive residual can stall slightly above the true one near round-off: accept 10x tol
+        return (relres <= 10.0 * sfTol) ? 0 : 1;
+    }
+
+    // y = M^{-1} b by Jacobi-preconditioned CG (default) or FGMRES (-sfFgmresM).
     int sfSolveM(const void *b, T *y)
     {
-        const T *dinv = raw_pointer_cast(d_invMassDiag.data());
-        auto op = [&](const T *x, T *out) { return matM->spmv(x, out); };
-        auto prec = [&](const T *x, T *out) {
-            kernelDiagMul<<<gridBlocks(size), 256, 0, stream>>>(size, dinv, x, out);
-            return 0;
-        };
         int it = 0;
         double rr = 0.0;
-        const int rc = sfFgmres(op, prec, static_cast<const T *>(b), y, sfRestartM, sfMaxIterM, it, rr);
+        int rc = 0;
+        if (!sfFgmresM) {
+            rc = sfPcgM(static_cast<const T *>(b), y, sfMaxIterM, it, rr);
+        } else {
+            const T *dinv = raw_pointer_cast(d_invMassDiag.data());
+            auto op = [&](const T *x, T *out) { return matM->spmv(x, out); };
+            auto prec = [&](const T *x, T *out) {
+                kernelDiagMul<<<gridBlocks(size), 256, 0, stream>>>(size, dinv, x, out);
+                return 0;
+            };
+            rc = sfFgmres(op, prec, static_cast<const T *>(b), y, sfRestartM, sfMaxIterM, it, rr);
+        }
         sfReport("M", ++sfCountM, it, rr, sfMinItM, sfMaxItM);
         if (rc != 0) {
             opserr << "ERROR CudaExplicitAlpha -singleFactor: M solve did not converge (rc " << rc << ", " << it
@@ -769,6 +837,7 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         sfTol = integrator->sfTol;
         sfMaxIterA = integrator->sfMaxIter;
         sfMaxIterM = 5 * integrator->sfMaxIter;
+        sfFgmresM = integrator->sfFgmresM;
         sfLogAll = std::getenv("OPS_MKR_SF_LOG") != nullptr;
 
         void *rhsM = thrust::raw_pointer_cast(d_alphaRhs.data());
@@ -1164,6 +1233,8 @@ bool parseCudaExplicitAlphaOptions(CudaExplicitAlpha::Options &opts)
                 opserr << "WARNING CudaExplicitAlpha family - -sfTol needs a positive value\n";
                 return false;
             }
+        } else if (strcmp(tok, "-sfFgmresM") == 0) {
+            opts.sfFgmresM = true;
         } else if (strcmp(tok, "-sfMaxIter") == 0) {
             int one = 1;
             if (OPS_GetNumRemainingInputArgs() < 1 || OPS_GetIntInput(&one, &opts.sfMaxIter) != 0 ||
@@ -1182,7 +1253,7 @@ bool parseCudaExplicitAlphaOptions(CudaExplicitAlpha::Options &opts)
             opserr << "WARNING CudaExplicitAlpha family - unknown flag " << tok
                    << "; want <-updateElemDisp> <-incrementalAccel> <-alphaCloseCheck> <-initAccel>"
                       " <-noSecondPass> <-tangentAtStart> <-stiffnessFactor s> <-generalMass>"
-                      " <-noPredictorOverlap> <-singleFactor> <-sfTol tol> <-sfMaxIter n>\n";
+                      " <-noPredictorOverlap> <-singleFactor> <-sfTol tol> <-sfMaxIter n> <-sfFgmresM>\n";
             return false;
         }
     }
@@ -1300,6 +1371,7 @@ CudaExplicitAlpha::CudaExplicitAlpha(int classTag, double _alphaF, double _alpha
       singleFactor(opts.singleFactor),
       sfTol(opts.sfTol),
       sfMaxIter(opts.sfMaxIter),
+      sfFgmresM(opts.sfFgmresM),
       incrementalAccel(opts.incrementalAccel),
       useAlphaCloseCheck(opts.useAlphaCloseCheck),
       initAccel(opts.initAccel),

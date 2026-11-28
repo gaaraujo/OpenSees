@@ -49,6 +49,7 @@ public:
         bool singleFactor = false;     // -singleFactor: factorize only A_alpha; iterate for A and M
         double sfTol = 1.0e-12;        // -sfTol: relative residual of the -singleFactor iterations
         int sfMaxIter = 200;           // -sfMaxIter: iteration cap of the A solve (5x for the M solve)
+        bool sfFgmresM = false;        // -sfFgmresM: M solve by FGMRES instead of Jacobi-preconditioned CG
     };
 
     CudaExplicitAlpha();
@@ -91,6 +92,7 @@ protected:
     bool singleFactor;   // -singleFactor: one cuDSS factorization (A_alpha); FGMRES for A and M
     double sfTol;
     int sfMaxIter;
+    bool sfFgmresM;
     bool incrementalAccel;
     bool useAlphaCloseCheck;
     bool initAccel;     // -initAccel: start from the equilibrium acceleration M a0 = p - C v0 - f
