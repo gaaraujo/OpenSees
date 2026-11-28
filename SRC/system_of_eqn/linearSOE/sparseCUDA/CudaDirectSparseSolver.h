@@ -137,4 +137,5 @@ private:
     bool m_reuseLogAll = false;
     int reuseSolve(void *b, void *x, int n, void *stream, int &iters, double &relres);
     void reuseReport(const char *what, int iters, double relres, bool force);
+};
 #endif
