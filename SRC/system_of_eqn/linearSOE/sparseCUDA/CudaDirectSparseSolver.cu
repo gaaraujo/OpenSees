@@ -43,6 +43,17 @@
 
 // for parsing command line arguments
 #include <elementAPI.h>
+
+// OPS_CUDSS_TIMERS
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <FileStream.h>
 #include <unordered_map>
 
@@ -392,7 +403,66 @@ int CudaDirectSparseSolver::setLinearSOE(CudaBcsrLinSOE &theSOE) {
     return this->CudaBcsrLinSolver::setLinearSOE(theSOE);
 }
 
+// OPS_CUDSS_TIMERS=<prefix> (benchmark builds): one CSV row per solve() in <prefix>.<pid>.csv with the seconds
+// spent in factorization (first factorization or refactorization), GMRES (-reuseFactor) and the triangular
+// solve, and the whole call. The device is synchronized at entry and after each part, so work queued before
+// the call (matrix and right-hand-side transfers) is not counted here. Off by default: one cached branch.
+namespace {
+struct CuDSSSolveTimer {
+    std::FILE *f = nullptr;
+    long calls = 0;
+    CuDSSSolveTimer()
+    {
+        const char *p = std::getenv("OPS_CUDSS_TIMERS");
+        if (p == nullptr || *p == '\0')
+            return;
+#ifdef _WIN32
+        const long pid = static_cast<long>(_getpid());
+#else
+        const long pid = static_cast<long>(getpid());
+#endif
+        const std::string name = std::string(p) + "." + std::to_string(pid) + ".csv";
+        f = std::fopen(name.c_str(), "w");
+        if (f != nullptr)
+            std::fprintf(f, "call,t_entry,kind,factor,gmres,trisolve,gmres_iters,total\n");
+    }
+    ~CuDSSSolveTimer()
+    {
+        if (f != nullptr)
+            std::fclose(f);
+    }
+    static double now()
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+};
+CuDSSSolveTimer &cudssSolveTimer()
+{
+    static CuDSSSolveTimer t;
+    return t;
+}
+}  // namespace
+
 int CudaDirectSparseSolver::solve(void) {
+    CuDSSSolveTimer &timer = cudssSolveTimer();
+    const bool timed = timer.f != nullptr;
+    double t0 = 0.0, tFactor = 0.0, tGmres = 0.0, tSolve = 0.0, tMark = 0.0;
+    int gmresIters = 0;
+    char kind = 'S';  // S solve only, F factorization, R refactorization, G GMRES, X GMRES failed then refactorized
+    auto mark = [&]() { if (timed) { cudaDeviceSynchronize(); tMark = CuDSSSolveTimer::now(); } };
+    auto since = [&](double &acc) { if (timed) { cudaDeviceSynchronize(); acc += CuDSSSolveTimer::now() - tMark; } };
+    auto emit = [&]() {
+        if (!timed)
+            return;
+        cudaDeviceSynchronize();
+        std::fprintf(timer.f, "%ld,%.6f,%c,%.6e,%.6e,%.6e,%d,%.6e\n", ++timer.calls, t0, kind, tFactor, tGmres, tSolve,
+                     gmresIters, CuDSSSolveTimer::now() - t0);
+        std::fflush(timer.f);
+    };
+    if (timed) {
+        cudaDeviceSynchronize();
+        t0 = CuDSSSolveTimer::now();
+    }
     CudaBcsrLinSOE* theSOE = this->CudaBcsrLinSolver::getLinearSOE();
     if (theSOE == nullptr) {
         opserr << "WARNING: CudaDirectSparseSolver::solve() - LinearSOE not set" << endln;
@@ -421,9 +491,12 @@ int CudaDirectSparseSolver::solve(void) {
     m_matrix->bindValues(AValues);
 
     if (!m_matrix->isFactored()) {
+        kind = 'F';
+        mark();
         if (m_matrix->factorize(bValues, xValues) != 0) {
             return -1;
         }
+        since(tFactor);
         m_factorsStale = false;
         if (m_reuseFactor && m_reuseSolves == 0) {
             opserr << "CuDSS -reuseFactor: coefficient changes are solved by GMRES preconditioned by the "
@@ -431,9 +504,12 @@ int CudaDirectSparseSolver::solve(void) {
                    << " iterations); refactorized only when GMRES does not converge" << endln;
         }
     } else if (matrixStatus == CudaBcsrLinSOE::MatrixStatus::STRUCTURE_CHANGED) {
+        kind = 'F';
+        mark();
         if (m_matrix->factorize(bValues, xValues) != 0) {
             return -1;
         }
+        since(tFactor);
         m_factorsStale = false;
     } else if (m_reuseFactor &&
                (matrixStatus == CudaBcsrLinSOE::MatrixStatus::COEFFICIENTS_CHANGED || m_factorsStale)) {
@@ -441,7 +517,11 @@ int CudaDirectSparseSolver::solve(void) {
         ++m_reuseSolves;
         int it = 0;
         double rr = 0.0;
+        kind = 'G';
+        mark();
         const int rc = reuseSolve(bValues, xValues, theSOE->getNumRowBlocks(), theSOE->getCudaStream(), it, rr);
+        since(tGmres);
+        gmresIters = it;
         if (rc == 0) {
             m_factorsStale = true;
             m_reuseIters += it;
@@ -449,34 +529,44 @@ int CudaDirectSparseSolver::solve(void) {
             m_reuseMinIt = std::min(m_reuseMinIt, it);
             m_reuseMaxIt = std::max(m_reuseMaxIt, it);
             reuseReport("GMRES", it, rr, m_reuseSolves <= 3 || extreme || m_reuseSolves % 500 == 0);
+            emit();
             return 0;
         }
         if (rc < 0) {
             opserr << "WARNING: CudaDirectSparseSolver -reuseFactor - GMRES failed (rc " << rc
                    << "); refactorizing" << endln;
         }
+        kind = 'X';
+        mark();
         if (m_matrix->refactorize(bValues, xValues) != 0) {
             return -1;
         }
+        since(tFactor);
         m_factorsStale = false;
         ++m_reuseRefactors;
         ++m_reuseDirect;
         reuseReport("refactorized", it, rr, true);
     } else if (matrixStatus == CudaBcsrLinSOE::MatrixStatus::COEFFICIENTS_CHANGED) {
+        kind = 'R';
+        mark();
         if (m_matrix->refactorize(bValues, xValues) != 0) {
             return -1;
         }
+        since(tFactor);
     }
 
+    mark();
     if (m_matrix->solve(bValues, xValues) != 0) {
         opserr << "WARNING: CudaDirectSparseSolver::solve() - cuDSS solve failed" << endln;
         return -1;
     }
+    since(tSolve);
 
     if (m_verbose) {
         opserr << "INFO: CudaDirectSparseSolver::solve() - cuDSS solve successful" << endln;
     }
 
+    emit();
     return 0;
 }
 
