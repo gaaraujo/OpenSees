@@ -56,11 +56,40 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#include <algorithm>
+#include <thrust/execution_policy.h>
+#include <thrust/inner_product.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
 using namespace CudaUtils;
+
+// -reuseFactor helpers (double precision, on the SOE stream)
+namespace {
+__global__ void reuseAxpy(int n, double a, const double *x, double *y)
+{
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) y[i] += a * x[i];
+}
+__global__ void reuseScaleCopy(int n, double a, const double *x, double *y)
+{
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) y[i] = a * x[i];
+}
+__global__ void reuseSub(int n, const double *b, const double *w, double *r)
+{
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) r[i] = b[i] - w[i];
+}
+inline int reuseGrid(int n) { return std::max(1, std::min((n + 255) / 256, 4096)); }
+inline double reuseDot(cudaStream_t s, int n, const double *a, const double *b)
+{
+    return thrust::inner_product(thrust::cuda::par.on(s), thrust::device_pointer_cast(a),
+                                 thrust::device_pointer_cast(a) + n, thrust::device_pointer_cast(b), 0.0);
+}
+} // namespace
 
 #ifdef _WIN32
 static void printCuDSSPathHint()
@@ -143,7 +172,10 @@ CudaDirectSparseSolver::CudaDirectSparseSolver(CudaPrecision precision, bool ver
                                const std::vector<int>& deviceIndices,
                                int irNSteps,
                                double irTol,
-                               int deviceId)
+                               int deviceId,
+                               bool reuseFactor,
+                               double reuseTol,
+                               int reuseMaxIter)
     :CudaBcsrLinSolver(SOLVER_TAGS_CudaDirectSparseSolver, precision), 
     m_verbose(verbose),
     m_hybridMemoryMode(hybridMemoryMode),
@@ -157,8 +189,18 @@ CudaDirectSparseSolver::CudaDirectSparseSolver(CudaPrecision precision, bool ver
     m_deviceId(deviceId),
     m_irNSteps(irNSteps),
     m_irTol(irTol),
-    m_matrix(nullptr)
+    m_matrix(nullptr),
+    m_reuseFactor(reuseFactor),
+    m_reuseTol(reuseTol),
+    m_reuseMaxIter(reuseMaxIter)
 {
+    if (m_reuseFactor && (precision != CudaPrecision::dDDI || cudssMatType != CuDSSMatrixType::FULL)) {
+        opserr << "WARNING: CudaDirectSparseSolver - -reuseFactor needs precision dDDI and matrixType full; "
+               << "factorization reuse disabled" << endln;
+        m_reuseFactor = false;
+    }
+    const char *logAll = std::getenv("OPS_CUDSS_REUSE_LOG");
+    m_reuseLogAll = (logAll != nullptr && logAll[0] == '1');
     if (!isUniformPrecision(precision)) {
         opserr << "ERROR: CudaDirectSparseSolver::CudaDirectSparseSolver() - "
                << "Precision " << cudaPrecisionToString(precision) << " is not supported by cuDSS. "
@@ -221,6 +263,108 @@ void CudaDirectSparseSolver::releaseDeviceResources(void)
     // CudaCsrMatrix / CuDSSBackend hold the SOE stream as externalStream.
     delete m_matrix;
     m_matrix = nullptr;
+    if (m_reuseWork != nullptr) {
+        cudaFree(m_reuseWork);
+        m_reuseWork = nullptr;
+        m_reuseWorkRows = 0;
+    }
+    m_factorsStale = false;
+}
+
+void CudaDirectSparseSolver::reuseReport(const char *what, int iters, double relres, bool force)
+{
+    if (!(force || m_reuseLogAll)) {
+        return;
+    }
+    opserr << "CuDSS -reuseFactor: " << what << " solve " << m_reuseSolves << " iterations " << iters
+           << " relres " << relres << " (GMRES solves " << (m_reuseSolves - m_reuseDirect) << ", iterations "
+           << m_reuseIters << ", range " << (m_reuseMinIt > m_reuseMaxIt ? 0 : m_reuseMinIt) << "-"
+           << std::max(m_reuseMaxIt, 0) << "; refactorizations " << m_reuseRefactors << ")" << endln;
+}
+
+// Right-preconditioned GMRES without restarts (x0 = 0): Krylov space of A M^{-1}, where M^{-1} is a
+// cuDSS solve with the current (outdated) factors and A x a cuSPARSE product with the current values.
+// Returns 0 when the true relative residual ||b - A x|| / ||b|| <= 10 reuseTol after the GMRES estimate
+// met reuseTol, 1 if not converged within reuseMaxIter, < 0 on a failure or non-finite values.
+int CudaDirectSparseSolver::reuseSolve(void *bv, void *xv, int n, void *streamv, int &iters, double &relres)
+{
+    cudaStream_t s = static_cast<cudaStream_t>(streamv);
+    const int m = m_reuseMaxIter;
+    const size_t ld = (static_cast<size_t>(n) + 31) / 32 * 32;   // 256-byte stride per vector
+    iters = 0;
+    relres = 0.0;
+    if (m_reuseWork == nullptr || m_reuseWorkRows != static_cast<size_t>(n)) {
+        if (m_reuseWork != nullptr) cudaFree(m_reuseWork);
+        m_reuseWork = nullptr;
+        if (cudaMalloc(&m_reuseWork, static_cast<size_t>(m + 3) * ld * sizeof(double)) != cudaSuccess) {
+            opserr << "ERROR: CudaDirectSparseSolver -reuseFactor - cannot allocate GMRES work vectors" << endln;
+            m_reuseWorkRows = 0;
+            return -1;
+        }
+        m_reuseWorkRows = static_cast<size_t>(n);
+    }
+    double *V = static_cast<double *>(m_reuseWork);           // m + 1 basis vectors
+    double *w = V + static_cast<size_t>(m + 1) * ld;
+    double *z = w + ld;
+    const double *b = static_cast<const double *>(bv);
+    double *x = static_cast<double *>(xv);
+    const int grid = reuseGrid(n);
+
+    const double bnorm = std::sqrt(reuseDot(s, n, b, b));
+    if (!std::isfinite(bnorm)) return -4;
+    if (bnorm == 0.0) {
+        cudaMemsetAsync(x, 0, static_cast<size_t>(n) * sizeof(double), s);
+        return 0;
+    }
+    std::vector<double> H(static_cast<size_t>(m + 1) * m, 0.0), cs(m), sn(m), g(m + 1, 0.0), y(m);
+    auto h = [&](int i, int j) -> double & { return H[static_cast<size_t>(i) + static_cast<size_t>(j) * (m + 1)]; };
+    reuseScaleCopy<<<grid, 256, 0, s>>>(n, 1.0 / bnorm, b, V);
+    g[0] = bnorm;
+    int k = 0;
+    for (int j = 0; j < m; ++j) {
+        double *vj = V + static_cast<size_t>(j) * ld;
+        if (m_matrix->solve(vj, z) != 0) return -2;            // z = M^{-1} v_j
+        if (m_matrix->spmv(z, w) != 0) return -3;              // w = A z
+        for (int i = 0; i <= j; ++i) {                         // modified Gram-Schmidt
+            const double *vi = V + static_cast<size_t>(i) * ld;
+            const double hij = reuseDot(s, n, w, vi);
+            h(i, j) = hij;
+            reuseAxpy<<<grid, 256, 0, s>>>(n, -hij, vi, w);
+        }
+        const double hn = std::sqrt(reuseDot(s, n, w, w));
+        h(j + 1, j) = hn;
+        if (hn > 0.0) reuseScaleCopy<<<grid, 256, 0, s>>>(n, 1.0 / hn, w, V + static_cast<size_t>(j + 1) * ld);
+        for (int i = 0; i < j; ++i) {                          // previous Givens rotations
+            const double t = cs[i] * h(i, j) + sn[i] * h(i + 1, j);
+            h(i + 1, j) = -sn[i] * h(i, j) + cs[i] * h(i + 1, j);
+            h(i, j) = t;
+        }
+        const double den = std::hypot(h(j, j), h(j + 1, j));
+        cs[j] = (den > 0.0) ? h(j, j) / den : 1.0;
+        sn[j] = (den > 0.0) ? h(j + 1, j) / den : 0.0;
+        h(j, j) = den;
+        h(j + 1, j) = 0.0;
+        g[j + 1] = -sn[j] * g[j];
+        g[j] = cs[j] * g[j];
+        ++iters;
+        k = j + 1;
+        relres = std::fabs(g[j + 1]) / bnorm;
+        if (!std::isfinite(relres)) return -4;
+        if (relres <= m_reuseTol || hn == 0.0) break;
+    }
+    for (int i = k - 1; i >= 0; --i) {                         // back substitution
+        double sum = g[i];
+        for (int l = i + 1; l < k; ++l) sum -= h(i, l) * y[l];
+        y[i] = (h(i, i) != 0.0) ? sum / h(i, i) : 0.0;
+    }
+    cudaMemsetAsync(w, 0, static_cast<size_t>(n) * sizeof(double), s);
+    for (int i = 0; i < k; ++i) reuseAxpy<<<grid, 256, 0, s>>>(n, y[i], V + static_cast<size_t>(i) * ld, w);
+    if (m_matrix->solve(w, x) != 0) return -2;                 // x = M^{-1} V y
+    if (m_matrix->spmv(x, w) != 0) return -3;                  // true residual
+    reuseSub<<<grid, 256, 0, s>>>(n, b, w, z);
+    relres = std::sqrt(reuseDot(s, n, z, z)) / bnorm;
+    if (!std::isfinite(relres)) return -4;
+    return (relres <= 10.0 * m_reuseTol) ? 0 : 1;
 }
 
 CudaDirectSparseSolver::~CudaDirectSparseSolver()
@@ -280,10 +424,44 @@ int CudaDirectSparseSolver::solve(void) {
         if (m_matrix->factorize(bValues, xValues) != 0) {
             return -1;
         }
+        m_factorsStale = false;
+        if (m_reuseFactor && m_reuseSolves == 0) {
+            opserr << "CuDSS -reuseFactor: coefficient changes are solved by GMRES preconditioned by the "
+                   << "existing factorization (tolerance " << m_reuseTol << ", at most " << m_reuseMaxIter
+                   << " iterations); refactorized only when GMRES does not converge" << endln;
+        }
     } else if (matrixStatus == CudaBcsrLinSOE::MatrixStatus::STRUCTURE_CHANGED) {
         if (m_matrix->factorize(bValues, xValues) != 0) {
             return -1;
         }
+        m_factorsStale = false;
+    } else if (m_reuseFactor &&
+               (matrixStatus == CudaBcsrLinSOE::MatrixStatus::COEFFICIENTS_CHANGED || m_factorsStale)) {
+        // Coefficients changed since the factorization: GMRES with the outdated factors, refactorize on failure.
+        ++m_reuseSolves;
+        int it = 0;
+        double rr = 0.0;
+        const int rc = reuseSolve(bValues, xValues, theSOE->getNumRowBlocks(), theSOE->getCudaStream(), it, rr);
+        if (rc == 0) {
+            m_factorsStale = true;
+            m_reuseIters += it;
+            const bool extreme = it < m_reuseMinIt || it > m_reuseMaxIt;
+            m_reuseMinIt = std::min(m_reuseMinIt, it);
+            m_reuseMaxIt = std::max(m_reuseMaxIt, it);
+            reuseReport("GMRES", it, rr, m_reuseSolves <= 3 || extreme || m_reuseSolves % 500 == 0);
+            return 0;
+        }
+        if (rc < 0) {
+            opserr << "WARNING: CudaDirectSparseSolver -reuseFactor - GMRES failed (rc " << rc
+                   << "); refactorizing" << endln;
+        }
+        if (m_matrix->refactorize(bValues, xValues) != 0) {
+            return -1;
+        }
+        m_factorsStale = false;
+        ++m_reuseRefactors;
+        ++m_reuseDirect;
+        reuseReport("refactorized", it, rr, true);
     } else if (matrixStatus == CudaBcsrLinSOE::MatrixStatus::COEFFICIENTS_CHANGED) {
         if (m_matrix->refactorize(bValues, xValues) != 0) {
             return -1;
@@ -324,7 +502,10 @@ CudaDirectSparseSolver::getCopy(void) const
         m_deviceIndices,
         m_irNSteps,
         m_irTol,
-        m_deviceId);
+        m_deviceId,
+        m_reuseFactor,
+        m_reuseTol,
+        m_reuseMaxIter);
 }
 
 int CudaDirectSparseSolver::setupMatrices() {
@@ -395,6 +576,9 @@ struct CuDSSConfig {
     bool verifyRuntime = false;           // Optional early cuda/cuDSS smoke test at system time
     int irNSteps = 0;                     // Iterative refinement steps (0 = disabled)
     double irTol = 0.0;                   // IR tolerance (0 = fixed-step, no convergence check)
+    bool reuseFactor = false;             // GMRES with the outdated factorization on coefficient changes
+    double reuseTol = 1.0e-10;            // GMRES relative residual for -reuseFactor
+    int reuseMaxIter = 30;                // GMRES iterations before refactorizing
 };
 
 class CuDSSParameterParser {
@@ -507,6 +691,30 @@ CuDSSParameterParser::configParsers = {
             if (tol < 0.0) throw std::invalid_argument("irTol must be >= 0");
             config.irTol = tol;
         }
+    }},
+    {"reuseFactor", [](CuDSSConfig& config) {
+        int numData = 1;
+        int flag = 0;
+        if (OPS_GetIntInput(&numData, &flag) == 0) {
+            if (flag != 0 && flag != 1) throw std::invalid_argument("reuseFactor must be 0 or 1");
+            config.reuseFactor = (flag == 1);
+        }
+    }},
+    {"reuseTol", [](CuDSSConfig& config) {
+        int numData = 1;
+        double tol = 0.0;
+        if (OPS_GetDoubleInput(&numData, &tol) == 0) {
+            if (!(tol > 0.0)) throw std::invalid_argument("reuseTol must be > 0");
+            config.reuseTol = tol;
+        }
+    }},
+    {"reuseMaxIter", [](CuDSSConfig& config) {
+        int numData = 1;
+        int n = 0;
+        if (OPS_GetIntInput(&numData, &n) == 0) {
+            if (n < 1) throw std::invalid_argument("reuseMaxIter must be >= 1");
+            config.reuseMaxIter = n;
+        }
     }}
 };
 
@@ -561,6 +769,10 @@ void CuDSSParameterParser::printUsageInfo() {
     opserr << "  -irTol <double>                 IR relative-residual tolerance (default: 0)" << endln;
     opserr << "                                  irTol=0: exactly irNSteps iterations, no convergence check" << endln;
     opserr << "                                  irTol>0: early stop when ||r||/||b|| < irTol (max irNSteps)" << endln;
+    opserr << "  -reuseFactor <0|1>              On coefficient changes, GMRES preconditioned by the existing" << endln;
+    opserr << "                                  factorization; refactorize only if it does not converge (default: 0)" << endln;
+    opserr << "  -reuseTol <double>              GMRES relative residual for reuseFactor (default: 1e-10)" << endln;
+    opserr << "  -reuseMaxIter <int>             GMRES iterations before refactorizing (default: 30)" << endln;
     opserr << "Notes:" << endln;
     opserr << "  - hybridMemoryMode and hybridExecuteMode are mutually exclusive" << endln;
     opserr << "  - When multiThreadingMode is enabled: set OMP_NUM_THREADS or CUDSS_THREADING_LIB as needed" << endln;
@@ -594,7 +806,10 @@ CudaBcsrLinSolver* createCuDSSSolverFromConfig(const CuDSSConfig& config) {
         /*deviceIndices=*/{},
         config.irNSteps,
         config.irTol,
-        config.deviceId
+        config.deviceId,
+        config.reuseFactor,
+        config.reuseTol,
+        config.reuseMaxIter
     );
 }
 

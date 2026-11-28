@@ -69,7 +69,10 @@ public:
         const std::vector<int>& deviceIndices = {},
         int irNSteps = 0,
         double irTol = 0.0,
-        int deviceId = -1
+        int deviceId = -1,
+        bool reuseFactor = false,
+        double reuseTol = 1.0e-10,
+        int reuseMaxIter = 30
     );
     
     // Destructor
@@ -119,5 +122,19 @@ private:
     int ensureMatrix(CudaBcsrLinSOE *theSOE);
 
     CudaCsrMatrix *m_matrix = nullptr;
-};
+
+    // -reuseFactor: when only the coefficients change, solve with GMRES on the current matrix,
+    // right-preconditioned by the existing (outdated) cuDSS factorization; refactorize only if
+    // GMRES does not reach reuseTol within reuseMaxIter iterations (double precision, full storage).
+    bool m_reuseFactor;
+    double m_reuseTol;
+    int m_reuseMaxIter;
+    bool m_factorsStale = false;        // factors are from an older matrix than the current one
+    void *m_reuseWork = nullptr;        // device: (reuseMaxIter + 1) Krylov vectors + 2 work vectors
+    size_t m_reuseWorkRows = 0;
+    long m_reuseSolves = 0, m_reuseIters = 0, m_reuseRefactors = 0, m_reuseDirect = 0;
+    int m_reuseMinIt = 1 << 30, m_reuseMaxIt = -1;
+    bool m_reuseLogAll = false;
+    int reuseSolve(void *b, void *x, int n, void *stream, int &iters, double &relres);
+    void reuseReport(const char *what, int iters, double relres, bool force);
 #endif
