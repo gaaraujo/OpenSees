@@ -672,22 +672,32 @@ struct ImplT : CudaExplicitAlpha::ImplBase {
         return (relres <= 10.0 * sfTol) ? 0 : 1;
     }
 
-    // y = M^{-1} b by Jacobi-preconditioned CG (default) or FGMRES (-sfFgmresM).
+    // y = M^{-1} b by Jacobi-preconditioned CG (default) or FGMRES (-sfFgmresM). If CG breaks down because M
+    // is not positive definite (for example a PML mass), the solve is repeated with FGMRES, which is then kept.
     int sfSolveM(const void *b, T *y)
     {
         int it = 0;
         double rr = 0.0;
         int rc = 0;
-        if (!sfFgmresM) {
-            rc = sfPcgM(static_cast<const T *>(b), y, sfMaxIterM, it, rr);
-        } else {
+        auto fgmres = [&]() {
             const T *dinv = raw_pointer_cast(d_invMassDiag.data());
             auto op = [&](const T *x, T *out) { return matM->spmv(x, out); };
             auto prec = [&](const T *x, T *out) {
                 kernelDiagMul<<<gridBlocks(size), 256, 0, stream>>>(size, dinv, x, out);
                 return 0;
             };
-            rc = sfFgmres(op, prec, static_cast<const T *>(b), y, sfRestartM, sfMaxIterM, it, rr);
+            return sfFgmres(op, prec, static_cast<const T *>(b), y, sfRestartM, sfMaxIterM, it, rr);
+        };
+        if (!sfFgmresM) {
+            rc = sfPcgM(static_cast<const T *>(b), y, sfMaxIterM, it, rr);
+            if (rc == -5) {
+                opserr << "CudaExplicitAlpha -singleFactor: M is not positive definite (CG breakdown after " << it
+                       << " iterations); the M solve uses FGMRES from now on\n";
+                sfFgmresM = true;
+                rc = fgmres();
+            }
+        } else {
+            rc = fgmres();
         }
         sfReport("M", ++sfCountM, it, rr, sfMinItM, sfMaxItM);
         if (rc != 0) {
