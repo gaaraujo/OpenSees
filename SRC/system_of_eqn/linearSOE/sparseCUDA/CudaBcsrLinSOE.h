@@ -162,6 +162,12 @@ public:
     int formAp(const Vector &p, Vector &Ap) override;
     LinearSOE *getCopy(void) const override;
     
+    /** One-shot replacement of the next solve(): x = A^{-1} b computed by fn(ctx, deviceB, deviceX)
+     *  instead of the linked solver (which then never factorizes A). Cleared when used. Used by
+     *  CudaExplicitAlpha -singleFactor, which re-arms it every step. */
+    using ExternalSolveFn = int (*)(void *ctx, const void *deviceB, void *deviceX);
+    void setExternalSolve(ExternalSolveFn fn, void *ctx) { m_externalSolve = fn; m_externalSolveCtx = ctx; }
+
     // Set and get the associated CudaBcsrLinSolver object
     int setCudaBcsrLinSolver(CudaBcsrLinSolver &newSolver);
     CudaBcsrLinSolver* getCudaBcsrLinSolver(void);
@@ -274,7 +280,10 @@ public:
     virtual const int* getDeviceColIndices(void) const = 0;
     virtual int* getDeviceColIndices(void) = 0;
 
-protected:    
+protected:
+    ExternalSolveFn m_externalSolve = nullptr;
+    void *m_externalSolveCtx = nullptr;
+
     // Track the status of the matrix
     MatrixStatus m_matrixStatus;
     

@@ -61,6 +61,8 @@ public:
 
     void reset();
     void detachSharedSpmvPattern() { m_spmv.sharedPattern = nullptr; }
+    // Frees the cuDSS factorization (and its device memory); structure and values stay bound.
+    void releaseFactorization() { destroyCuDSS(); }
 
     int bindStructure(int numRows, int numNnz, const int *rowPtr, const int *colIdx);
     int copyStructure(int numRows, int numNnz, const int *rowPtr, const int *colIdx);

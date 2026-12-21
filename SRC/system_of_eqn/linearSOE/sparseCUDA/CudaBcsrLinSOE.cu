@@ -1089,9 +1089,22 @@ int CudaBcsrLinSOE::solve(void)
         syncAValuesToDevice();
     }
     
+    if (m_externalSolve != nullptr) {
+        ExternalSolveFn fn = m_externalSolve;
+        void *ctx = m_externalSolveCtx;
+        m_externalSolve = nullptr;  // one-shot
+        m_externalSolveCtx = nullptr;
+        const int rc = fn(ctx, getDeviceB(), getDeviceX());
+        if (rc == 0) {
+            m_matrixStatus = MatrixStatus::UNCHANGED;
+            setXPrimaryLocation(DataLocation::Device);
+        }
+        return rc;
+    }
+
     // Get the cuda solver
     CudaBcsrLinSolver* theCudaSolver = getCudaBcsrLinSolver();
-    
+
     if (theCudaSolver != nullptr) {
         // Solve the system of equations
         int solverOk = theCudaSolver->solve();
